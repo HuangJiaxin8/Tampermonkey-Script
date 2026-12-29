@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         简阅 · 知乎页面简化免登录
 // @namespace    local.zhihu-lite
-// @version      1.3.2
+// @version      1.3.3
 // @description  把知乎网页版替换为干净、无品牌痕迹的全屏阅读器「简阅」，保留关注、推荐、热榜、专栏、圈子入口，支持公开回答与评论、登录同步、连续加载和深色模式。
 // @match        https://www.zhihu.com/*
 // @run-at       document-start
@@ -22,13 +22,14 @@
     return;
   }
 
-  const VERSION = '1.3.2';
+  const VERSION = '1.3.3';
   const HOT_PAGE_TITLE = '今日热榜 · 简阅';
   const HOT_API = 'https://api.zhihu.com/topstory/hot-list';
   const ME_API = 'https://www.zhihu.com/api/v4/me';
   const DARK_KEY = 'zhihu-lite-dark';
   const LOGIN_FLAG = 'zhlite_login_mode';
   const SITE_BASE = 'https://www.zhihu.com';
+  const SEARCH_PAGE = 'https://www.zhihu.com/search';
   const ANSWERS_INCLUDE = 'data[*].content,voteup_count,comment_count,author';
   const ANSWER_LONG_LIMIT = 900;
   const COMMENT_PAGE_SIZE = 20;
@@ -98,11 +99,16 @@ html.zhlite-dark #zhlite-root {
 .zhlite-brand svg { width:22px; height:22px; color:var(--accent); flex:0 0 auto; }
 .zhlite-brand-name { font-size:16px; font-weight:750; letter-spacing:.02em; }
 .zhlite-brand-sub { font-size:12px; color:var(--text-2); padding-left:8px; border-left:1px solid var(--border); line-height:16px; }
-.zhlite-filter-wrap { position:relative; display:flex; align-items:center; min-width:0; }
-.zhlite-filter-wrap svg { position:absolute; left:10px; width:15px; height:15px; color:var(--text-2); pointer-events:none; }
+.zhlite-search-form, .zhlite-filter-wrap { position:relative; display:flex; align-items:center; min-width:0; }
+.zhlite-search-form { flex:1 1 260px; max-width:360px; }
+.zhlite-search-form > svg, .zhlite-filter-wrap svg { position:absolute; left:10px; width:15px; height:15px; color:var(--text-2); pointer-events:none; }
 #zhlite-filter { width:260px; max-width:32vw; height:36px; padding:0 12px 0 32px; border:1px solid var(--border); border-radius:9px; background:var(--surface); color:var(--text); font-size:13.5px; outline:none; transition:border-color .15s, box-shadow .15s, background .15s; }
-#zhlite-filter::placeholder { color:var(--text-2); }
-#zhlite-filter:focus { border-color:var(--accent); background:var(--panel); box-shadow:0 0 0 3px var(--accent-bg); }
+#zhlite-search { width:100%; min-width:0; height:36px; padding:0 50px 0 32px; border:1px solid var(--border); border-radius:9px; background:var(--surface); color:var(--text); font-size:13.5px; outline:none; box-sizing:border-box; transition:border-color .15s, box-shadow .15s, background .15s; -webkit-appearance:none; appearance:none; }
+#zhlite-search::-webkit-search-cancel-button { -webkit-appearance:none; appearance:none; }
+#zhlite-filter::placeholder, #zhlite-search::placeholder { color:var(--text-2); }
+#zhlite-filter:focus, #zhlite-search:focus { border-color:var(--accent); background:var(--panel); box-shadow:0 0 0 3px var(--accent-bg); }
+.zhlite-search-submit { position:absolute; right:3px; top:3px; height:30px; padding:0 9px; border:0; border-radius:6px; background:transparent; color:var(--accent); font-size:12px; font-weight:650; white-space:nowrap; }
+.zhlite-search-submit:hover { background:var(--accent-bg); }
 .zhlite-btn { display:inline-flex; align-items:center; justify-content:center; gap:6px; height:36px; padding:0 12px; border:1px solid var(--border); border-radius:8px; background:var(--panel); color:var(--text); font-size:13.5px; font-weight:550; white-space:nowrap; transition:background .15s,border-color .15s,color .15s; }
 .zhlite-btn:hover:not(:disabled) { background:var(--surface-hover); border-color:var(--border-strong); }
 #zhlite-root .zhlite-btn-primary { background:var(--accent); border-color:var(--accent); color:#fff; }
@@ -355,7 +361,8 @@ html.zhlite-dark .zhlite-toast { background:#e6edf3; color:#0d1117; }
   .zhlite-topbar-left, .zhlite-topbar-right { gap:6px; }
   .zhlite-brand-sub { display:none; }
   .zhlite-brand { padding:0 4px; gap:6px; }
-  #zhlite-filter { width:150px; max-width:26vw; }
+  .zhlite-search-form { flex:1 1 140px; }
+  #zhlite-filter { width:120px; max-width:24vw; }
   .zhlite-auth-name { max-width:82px; }
   .zhlite-view { padding:20px 14px 56px; }
   .zhlite-question-title { font-size:22px; }
@@ -368,6 +375,10 @@ html.zhlite-dark .zhlite-toast { background:#e6edf3; color:#0d1117; }
 }
 @media (max-width: 560px) {
   .zhlite-brand-name { display:none; }
+  .zhlite-search-form { flex:1 1 90px; }
+  #zhlite-search { padding-right:10px; }
+  .zhlite-search-submit { display:none; }
+  #zhlite-filter { width:96px; }
   .zhlite-view { padding:16px 10px 48px; }
   .zhlite-hot-sub { display:none; }
   .zhlite-hot-head h2 { font-size:20px; }
@@ -1737,6 +1748,27 @@ html.zhlite-dark .zhlite-toast { background:#e6edf3; color:#0d1117; }
       }
     }
     reloadExpandedComments();
+  }
+
+  function buildZhihuSearchUrl(keyword) {
+    const q = String(keyword == null ? '' : keyword).replace(/^\s+|\s+$/g, '');
+    if (!q) return '';
+    return `${SEARCH_PAGE}?type=content&q=${encodeURIComponent(q)}&zhlite_native=1`;
+  }
+
+  function openZhihuSearch(keyword) {
+    const url = buildZhihuSearchUrl(keyword);
+    if (!url) {
+      showToast('请输入搜索关键词');
+      return false;
+    }
+    const win = window.open(url, '_blank');
+    if (win) {
+      try { win.opener = null; } catch (e) { /* ignore */ }
+    } else {
+      showToast('新窗口被拦截，请允许弹出窗口后重试');
+    }
+    return true;
   }
 
   function openLogin() {
@@ -3522,6 +3554,14 @@ html.zhlite-dark .zhlite-toast { background:#e6edf3; color:#0d1117; }
       return;
     }
     if (event.key === 'Escape') {
+      const searchInput = document.getElementById('zhlite-search');
+      if (searchInput && event.target === searchInput) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (searchInput.value) searchInput.value = '';
+        else searchInput.blur();
+        return;
+      }
       const filterInput = document.getElementById('zhlite-filter');
       if (state.view === 'hot' && state.tab === 'hot' && filterInput && filterInput.value.trim()) {
         event.preventDefault();
@@ -3599,6 +3639,11 @@ html.zhlite-dark .zhlite-toast { background:#e6edf3; color:#0d1117; }
     root.innerHTML = `<header class="zhlite-topbar">` +
       `<div class="zhlite-topbar-left">` +
       `<button type="button" class="zhlite-brand" data-action="go-home" title="返回列表" aria-label="简阅 阅读，返回列表">${ICON_BOOK}<span class="zhlite-brand-name">简阅</span><span class="zhlite-brand-sub">阅读</span></button>` +
+      `<form class="zhlite-search-form" id="zhlite-search-form" role="search" action="${SEARCH_PAGE}" method="get" target="_blank" autocomplete="off">` +
+      `${ICON_SEARCH}<input type="hidden" name="type" value="content"><input type="hidden" name="zhlite_native" value="1">` +
+      `<input id="zhlite-search" type="search" name="q" autocomplete="off" spellcheck="false" placeholder="搜索问题、回答或文章" aria-label="搜索站内内容" enterkeyhint="search">` +
+      `<button type="submit" class="zhlite-search-submit" aria-label="搜索站内内容" title="搜索">搜索</button>` +
+      `</form>` +
       `<div class="zhlite-filter-wrap" id="zhlite-filter-wrap" hidden>${ICON_SEARCH}<input id="zhlite-filter" type="text" autocomplete="off" spellcheck="false" placeholder="筛选热榜标题或摘要" aria-label="筛选热榜"></div>` +
       `</div>` +
       `<div class="zhlite-topbar-right">` +
@@ -3628,6 +3673,15 @@ html.zhlite-dark .zhlite-toast { background:#e6edf3; color:#0d1117; }
         target.remove();
       }
     }, true);
+
+    const searchForm = document.getElementById('zhlite-search-form');
+    if (searchForm) {
+      searchForm.addEventListener('submit', (event) => {
+        event.preventDefault();
+        const input = document.getElementById('zhlite-search');
+        openZhihuSearch(input ? input.value : '');
+      });
+    }
 
     const filterInput = document.getElementById('zhlite-filter');
     if (filterInput) {
