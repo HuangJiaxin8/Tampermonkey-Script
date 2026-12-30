@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知识库检索 · 小红书伪装
 // @namespace    https://github.com/xhs-stealth/knowledge-reader
-// @version      1.0.4
+// @version      1.0.6
 // @description  将小红书网页版伪装为朴素、浅色优先、支持深色模式的在线知识库 / 文档检索与批注阅读器。保留搜索、频道切换、无限加载、笔记阅读、评论与回复能力。
 // @author       xhs-stealth
 // @match        https://www.xiaohongshu.com/*
@@ -10,7 +10,7 @@
 // ==/UserScript==
 
 /*
- * 知识库检索 · 小红书伪装  (version 1.0.4)
+ * 知识库检索 · 小红书伪装  (version 1.0.6)
  *
  * 快捷键：
  *   Alt + X   切换「图一 / 图二」（显示 / 收起阅读器左图）
@@ -37,7 +37,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.0.4';
+  var VERSION = '1.0.6';
   var INIT_KEY = '__xhsStealthInit__';
   var API_KEY = '__xhsStealth';
 
@@ -55,6 +55,7 @@
   var FAVICON_ID = 'xhs-stealth-favicon';
   var BRAND_ID = 'xhs-stealth-brand';
   var MORE_ID = 'xhs-stealth-home-more';
+  var SEARCH_LIST_ID = 'xhs-stealth-search-list';
   var BAR_ID = 'xhs-stealth-home-bar';
   var HISTORY_PANEL_ID = 'xhs-stealth-history-panel';
   var DARK_BTN_ID = 'xhs-stealth-dark-btn';
@@ -62,6 +63,7 @@
 
   var DARK_STORAGE_KEY = 'xhs-stealth-dark';
   var HISTORY_STORAGE_KEY = 'xhs-stealth-search-history';
+  var HISTORY_CLEARED_KEY = 'xhs-stealth-search-history-cleared';
   var DEFAULT_HISTORY = ['Java 并发编程', 'MySQL 索引优化', 'Spring Boot 自动配置', '分布式事务'];
   var GUESS_SEARCHES = ['Java 面试题', 'Redis 缓存设计', '系统架构设计', '前端性能优化', '数据库调优'];
 
@@ -124,8 +126,20 @@
     homeError: '',
     homeCategory: '',
     homeEpoch: 0,
+    homeFirstId: '',
+    homeCustomActive: false,
     lastNativeIds: new Set(),
     lastExplore: true,
+    // 搜索页（自建静态列表，避免原生虚拟列表回收节点导致滚动条跳动）
+    searchKey: '',
+    searchFirstId: '',
+    searchSeen: new Set(),
+    searchLoading: false,
+    searchActive: false,
+    searchEpoch: 0,
+    searchLastLoadAt: 0,
+    searchSyncRaf: 0,
+    lastRecordedSearchUrl: '',
     // 阅读器
     noteKey: '',
     mediaCollapsed: false,
@@ -579,8 +593,14 @@ header.mask-paper .input-box .standard-search-icon {
   column-width: auto !important;
   box-sizing: border-box !important;
 }
-#xhs-stealth-home-more { margin-top: 8px !important; }
+#xhs-stealth-home-more {
+  max-width: 1180px !important;
+  margin: 8px auto 0 !important;
+  padding: 0 !important;
+}
 #xhs-stealth-home-more:empty { display: none !important; }
+/* 首页使用自建静态文档列表时，隐藏原生虚拟瀑布流，避免其回收节点造成页面高度塌缩与滚动条跳动 */
+html.xhs-stealth-home-custom #exploreFeeds { display: none !important; }
 
 section.note-item.xhs-stealth-doc,
 section.note-item {
@@ -829,7 +849,8 @@ section.note-item .cover .video-icon {
   justify-content: center !important;
   gap: 14px !important;
   width: 100% !important;
-  margin: 4px 0 0 !important;
+  max-width: 1180px !important;
+  margin: 4px auto 0 !important;
   padding: 18px 0 34px !important;
   box-sizing: border-box !important;
   background: transparent !important;
@@ -2248,8 +2269,8 @@ header.mask-paper .input-box,
 .feeds-content,
 .feeds-content__feed-layer {
   width: 100% !important;
-  max-width: 100% !important;
-  margin: 0 !important;
+  max-width: 1180px !important;
+  margin: 0 auto !important;
   padding: 0 !important;
   transform: none !important;
   filter: none !important;
@@ -2639,6 +2660,19 @@ html body .ai-feeds-page::-webkit-scrollbar {
   font-weight: 600 !important;
 }
 /* 搜索结果列表：1180 居中、卡片间距 8，复用首页文档行视觉 */
+/* 搜索页使用自建静态列表时隐藏原生虚拟瀑布流，避免滚动时节点回收导致滚动条上下跳动 */
+.ai-feeds-page.xhs-stealth-search-custom .search-layout__main .feeds-wrapper { display: none !important; }
+#xhs-stealth-search-list {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 8px !important;
+  width: 100% !important;
+  max-width: 1180px !important;
+  margin: 0 auto !important;
+  padding: 0 !important;
+  box-sizing: border-box !important;
+}
+#xhs-stealth-search-list:empty { display: none !important; }
 .ai-feeds-page .search-layout__main,
 .ai-feeds-page .search-layout__main .feeds-wrapper {
   width: 100% !important;
@@ -2921,6 +2955,120 @@ html body .ai-feeds-page::-webkit-scrollbar {
 .ai-feeds-page .floating-btn-sets .back-top .tip-container .tip-text { color: #ffffff !important; }
 
 /* 加载中占位（原生 .feeds-loading 被基础规则隐藏，这里保持空白不露黑底） */
+
+/* 搜索结果页「点点 AI」右侧面板浅色适配：
+   原生站点该面板按暗色主题写死了白色/半透明白文字（rgba(255,255,255,.84/.56/.36)）和半透明底，
+   在浅色页面里会变成白底白字几乎不可见。这里把面板和内部文字、筛选、引用胶囊、继续对话按钮
+   统一改成浅色主题；深色模式仍沿用原生暗色样式，不在此选择器范围内。 */
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section {
+  background: #f8fafc !important;
+  color: #1f2328 !important;
+  border-radius: 8px !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section-divider .divider-line {
+  background: #e5e7eb !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .ai-chat-filter {
+  color: #57606a !important;
+  -webkit-text-fill-color: #57606a !important;
+  border-radius: 6px !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .ai-chat-filter:hover {
+  background: #eef2f6 !important;
+  color: #1f2328 !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .ai-chat-filter span {
+  color: #57606a !important;
+  -webkit-text-fill-color: #57606a !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .ai-chat-filter svg,
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .ai-chat-filter svg use {
+  color: #6e7781 !important;
+  fill: currentColor !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-ai-chat-header__name {
+  color: #1f2328 !important;
+  -webkit-text-fill-color: #1f2328 !important;
+  font-weight: 600 !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-ai-chat-header__tag {
+  background: #e6f7f4 !important;
+  color: #157d6b !important;
+  -webkit-text-fill-color: #157d6b !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-ai-chat-header__close {
+  color: #57606a !important;
+  -webkit-text-fill-color: #57606a !important;
+  border-radius: 6px !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-ai-chat-header__close:hover {
+  background: #eef2f6 !important;
+  color: #1f2328 !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-ai-chat-header__close svg,
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-ai-chat-header__close svg use {
+  color: inherit !important;
+  fill: currentColor !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .ai-chat-scroll-body { color: #1f2328 !important; }
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-thinking-carousel,
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-spark-source-header {
+  color: #57606a !important;
+  -webkit-text-fill-color: #57606a !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-spark-source-header-text {
+  color: #6e7781 !important;
+  -webkit-text-fill-color: #6e7781 !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-ai-md-container,
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-ai-md-container * {
+  color: #1f2328 !important;
+  -webkit-text-fill-color: #1f2328 !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-ai-md-container a {
+  color: #0969da !important;
+  -webkit-text-fill-color: #0969da !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-ai-sentence-quote {
+  background: #eef2f6 !important;
+  color: #57606a !important;
+  -webkit-text-fill-color: #57606a !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-ai-sentence-quote *,
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-ai-sentence-quote .xhs-ai-sq-title {
+  color: #57606a !important;
+  -webkit-text-fill-color: #57606a !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-unknown-spark-widget,
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-unsupported-message-card {
+  background: #ffffff !important;
+  border-color: #e5e7eb !important;
+  color: #6e7781 !important;
+  -webkit-text-fill-color: #6e7781 !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-unknown-spark-widget *,
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-unsupported-message-card * {
+  color: #6e7781 !important;
+  -webkit-text-fill-color: #6e7781 !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-ai-chat-continue__btn {
+  background: #ffffff !important;
+  border: 1px solid #d0d7de !important;
+  border-radius: 8px !important;
+  color: #1f2328 !important;
+  -webkit-text-fill-color: #1f2328 !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-ai-chat-continue__btn:hover {
+  background: #f3f4f6 !important;
+  border-color: #afb8c1 !important;
+}
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-ai-chat-continue__btn .xhs-ai-chat-continue__text,
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-ai-chat-continue__btn svg,
+html:not(.xhs-stealth-dark) .ai-feeds-page .ai-chat-section .xhs-ai-chat-continue__btn path {
+  color: #1f2328 !important;
+  -webkit-text-fill-color: #1f2328 !important;
+  fill: currentColor !important;
+}
 
 /* ===================== 深色模式（GitHub Dark） ===================== */
 html.xhs-stealth-dark {
@@ -3650,7 +3798,15 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
       }
       var parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        return parsed.filter(function (x) { return typeof x === 'string' && x.trim(); }).slice(0, 10);
+        var list = parsed.filter(function (x) { return typeof x === 'string' && x.trim(); }).slice(0, 10);
+        var cleared = false;
+        try { cleared = window.localStorage.getItem(HISTORY_CLEARED_KEY) === '1'; } catch (e2) {}
+        // 旧版本遗留的空数组 []（未记录主动清空）自动回填默认历史；只有用户点过「清空」才保持为空
+        if (!list.length && !cleared) {
+          list = DEFAULT_HISTORY.slice();
+          try { window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(list)); } catch (e3) {}
+        }
+        return list;
       }
     } catch (e) {}
     return DEFAULT_HISTORY.slice();
@@ -3659,10 +3815,17 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
   function rememberSearch(query) {
     var q = String(query || '').replace(/\s+/g, ' ').trim();
     if (!q) return;
-    var list = readHistory().filter(function (x) { return x !== q; });
+    var current = readHistory();
+    var wasCleared = false;
+    try { wasCleared = window.localStorage.getItem(HISTORY_CLEARED_KEY) === '1'; } catch (e0) {}
+    if (current[0] === q && !wasCleared) return;
+    var list = current.filter(function (x) { return x !== q; });
     list.unshift(q);
     list = list.slice(0, 10);
-    try { window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(list)); } catch (e) {}
+    try {
+      window.localStorage.removeItem(HISTORY_CLEARED_KEY);
+      window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(list));
+    } catch (e) {}
     if (state.historyPanelKey && state.historyPanelKey.indexOf(q) === -1) {
       updateHistoryPanel(true);
     }
@@ -3708,6 +3871,20 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
       var raw = params.get('keyword') || params.get('q') || params.get('query') || '';
       return safeDecodeKeyword(raw);
     } catch (e) { return ''; }
+  }
+
+  function recordSearchFromUrl() {
+    if (!state.enabled) return;
+    if (!isSearchPage()) {
+      if (state.lastRecordedSearchUrl) state.lastRecordedSearchUrl = '';
+      return;
+    }
+    var q = getSearchKeywordFromUrl();
+    if (!q) return;
+    var urlKey = location.pathname + location.search;
+    if (state.lastRecordedSearchUrl === urlKey) return;
+    state.lastRecordedSearchUrl = urlKey;
+    rememberSearch(q);
   }
 
   // ---------------------------------------------------------------------------
@@ -4338,6 +4515,36 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
     return found;
   }
 
+  function getPiniaInstance() {
+    var app = document.querySelector('#app');
+    if (!app || !app.__vue_app__) return null;
+    var gp = app.__vue_app__.config && app.__vue_app__.config.globalProperties;
+    return (gp && gp.$pinia) || null;
+  }
+
+  function getSearchStore() {
+    var pinia = getPiniaInstance();
+    if (!pinia) return null;
+    try {
+      if (pinia._s && typeof pinia._s.get === 'function') {
+        var direct = pinia._s.get('search');
+        if (direct) return direct;
+      }
+    } catch (e) {}
+    var found = null;
+    try {
+      if (pinia._s && typeof pinia._s.forEach === 'function') {
+        pinia._s.forEach(function (v) {
+          if (found) return;
+          try {
+            if (v && v.$id === 'search' && Array.isArray(v.feeds) && typeof v.loadMore === 'function') found = v;
+          } catch (e2) {}
+        });
+      }
+    } catch (e3) {}
+    return found;
+  }
+
   function ensureMoreContainer() {
     var more = document.getElementById(MORE_ID);
     if (!more) {
@@ -4346,9 +4553,11 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
       more.className = 'xhs-stealth-home-more';
     }
     var explore = document.querySelector('#exploreFeeds');
-    var host = explore ? explore.parentElement : (document.querySelector('.feeds-page') || document.body);
-    if (!host) return more;
-    if (!more.parentNode) host.appendChild(more);
+    var feedsPage = document.querySelector('.feeds-page');
+    // 首页 DOM 还没挂载时不要退回 body，否则列表会先按视口全宽闪一下再跳回 1180 居中
+    var host = explore ? explore.parentElement : feedsPage;
+    if (!host) return null;
+    if (more.parentNode !== host) host.appendChild(more);
     return more;
   }
 
@@ -4360,8 +4569,8 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
       return;
     }
     var more = ensureMoreContainer();
-    var explore = document.querySelector('#exploreFeeds');
-    var host = explore ? explore.parentElement : (document.querySelector('.feeds-page') || document.body);
+    if (!more) return;
+    var host = more.parentNode;
     if (!host) return;
     if (!bar) {
       bar = document.createElement('div');
@@ -4386,17 +4595,20 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
   }
 
   function getDocCount() {
-    var nativeCount = document.querySelectorAll('#exploreFeeds > section.note-item:not(.xhs-stealth-dup)').length;
     var moreCount = document.querySelectorAll('#' + MORE_ID + ' > .xhs-stealth-doc-row').length;
+    if (document.documentElement.classList.contains('xhs-stealth-home-custom')) return moreCount;
+    var nativeCount = document.querySelectorAll('#exploreFeeds > section.note-item:not(.xhs-stealth-dup)').length;
     return nativeCount + moreCount;
   }
 
-  function resetHomeCustom(keepNativeIds) {
+  function resetHomeCustom() {
     state.homeEpoch += 1;
-    state.homeSeen = new Set(keepNativeIds || []);
+    state.homeSeen = new Set();
     state.homeMoreIds = new Set();
     state.homeError = '';
     state.homeLoading = false;
+    state.homeFirstId = '';
+    state.homeCustomActive = false;
     var more = document.getElementById(MORE_ID);
     if (more) while (more.firstChild) more.removeChild(more.firstChild);
   }
@@ -4405,47 +4617,46 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
     if (!isExploreContext()) {
       if (state.lastExplore) {
         state.lastExplore = false;
-        resetHomeCustom([]);
+        resetHomeCustom();
+        document.documentElement.classList.remove('xhs-stealth-home-custom');
       }
       return;
     }
     state.lastExplore = true;
-    var explore = document.querySelector('#exploreFeeds');
-    if (!explore) return;
-    var items = explore.querySelectorAll(':scope > section.note-item');
-    var nativeIds = [];
-    for (var i = 0; i < items.length; i++) {
-      var id = getNoteId(items[i]);
-      if (id) nativeIds.push(id);
-      if (id && state.homeMoreIds.has(id)) toggleClass(items[i], 'xhs-stealth-dup', true);
-    }
     var store = getFeedStore();
-    var cat = store && store.query && store.query.category ? String(store.query.category) : '';
-    var overlap = 0;
-    for (var j = 0; j < nativeIds.length; j++) {
-      if (state.lastNativeIds.has(nativeIds[j])) overlap++;
+    var feeds = null;
+    try { feeds = store && Array.isArray(store.feeds) ? store.feeds : null; } catch (e) { feeds = null; }
+    if (!feeds || !feeds.length) {
+      // 没有可用的 Pinia 数据时退回原生列表
+      document.documentElement.classList.remove('xhs-stealth-home-custom');
+      state.homeCustomActive = false;
+      return;
     }
+    var firstEntry = feeds[0] || {};
+    var firstId = firstEntry.id || (firstEntry.noteCard && firstEntry.noteCard.noteId) || '';
+    if (!firstId) return;
+    var cat = store && store.query && store.query.category ? String(store.query.category) : '';
+    var more = ensureMoreContainer();
+    if (!more) return;
     var catChanged = !!(state.homeCategory && cat && cat !== state.homeCategory);
-    var replaced = state.lastNativeIds.size > 0 && nativeIds.length > 0 && overlap === 0 && nativeIds.some(function (id) { return !state.homeMoreIds.has(id); });
-    if (catChanged || replaced) {
-      resetHomeCustom(nativeIds);
+    var needRebuild = !more.children.length || !state.homeFirstId || state.homeFirstId !== firstId || catChanged;
+    if (needRebuild) {
+      // 首次渲染 / 切换频道 / 首条变化（原生刷新重置）：按 store.feeds 顺序重建静态列表
+      resetHomeCustom();
+      state.homeFirstId = firstId;
+      state.homeCategory = cat;
+      var epoch = state.homeEpoch;
+      renderNewFeeds(feeds, epoch);
+    } else {
+      renderNewFeeds(feeds, state.homeEpoch);
     }
     if (cat) state.homeCategory = cat;
-    state.lastNativeIds = new Set(nativeIds);
-    for (var k = 0; k < nativeIds.length; k++) state.homeSeen.add(nativeIds[k]);
-    // 自建容器中如果是原生已存在的 id，去重移除
-    var more = document.getElementById(MORE_ID);
-    if (more) {
-      var customRows = more.querySelectorAll(':scope > .xhs-stealth-doc-row');
-      var nativeSet = new Set(nativeIds);
-      for (var m = 0; m < customRows.length; m++) {
-        var rid = customRows[m].getAttribute('data-note-id');
-        if (rid && nativeSet.has(rid)) {
-          // 原生已经渲染同一篇文档，隐藏原生、保留自建行（避免重复计数）
-          var dup = explore.querySelector(':scope > section.note-item[data-note-id="' + cssEscape(rid) + '"]');
-          if (dup) toggleClass(dup, 'xhs-stealth-dup', true);
-        }
-      }
+    if (more.children.length) {
+      document.documentElement.classList.add('xhs-stealth-home-custom');
+      state.homeCustomActive = true;
+    } else {
+      document.documentElement.classList.remove('xhs-stealth-home-custom');
+      state.homeCustomActive = false;
     }
   }
 
@@ -4539,6 +4750,7 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
 
   function renderNewFeeds(feeds, epoch) {
     var more = ensureMoreContainer();
+    if (!more) return 0;
     var added = 0;
     if (!Array.isArray(feeds)) return 0;
     for (var i = 0; i < feeds.length; i++) {
@@ -4551,11 +4763,6 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
       if (more.querySelector(':scope > .xhs-stealth-doc-row[data-note-id="' + cssEscape(id) + '"]')) {
         state.homeSeen.add(id);
         state.homeMoreIds.add(id);
-        continue;
-      }
-      var nativeDup = document.querySelector('#exploreFeeds > section.note-item[data-note-id="' + cssEscape(id) + '"]');
-      if (nativeDup) {
-        state.homeSeen.add(id);
         continue;
       }
       var row = buildDocRow(entry, i);
@@ -4574,6 +4781,146 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
     });
   }
 
+  function entryDocId(entry) {
+    if (!entry) return '';
+    var card = entry.noteCard || entry.note_card || entry.note || {};
+    return entry.id || card.noteId || card.note_id || entry.noteId || '';
+  }
+
+  function deactivateSearchCustom() {
+    var page = document.querySelector('.ai-feeds-page');
+    var list = document.getElementById(SEARCH_LIST_ID);
+    var had = state.searchActive || state.searchSeen.size > 0 || !!list || !!(page && page.classList.contains('xhs-stealth-search-custom'));
+    if (!had) return;
+    if (page) page.classList.remove('xhs-stealth-search-custom');
+    if (list && list.parentNode) list.parentNode.removeChild(list);
+    state.searchActive = false;
+    state.searchSeen = new Set();
+    state.searchKey = '';
+    state.searchFirstId = '';
+    state.searchLoading = false;
+    state.searchEpoch += 1;
+    if (state.searchSyncRaf) {
+      try { window.cancelAnimationFrame(state.searchSyncRaf); } catch (e) {}
+      state.searchSyncRaf = 0;
+    }
+  }
+
+  function syncSearchFeedState() {
+    if (!state.enabled) return;
+    var page = document.querySelector('.ai-feeds-page');
+    if (!isSearchPage() || !page) { deactivateSearchCustom(); return; }
+    var main = page.querySelector('.search-layout__main');
+    var wrapper = main && main.querySelector('.feeds-wrapper');
+    var store = getSearchStore();
+    var feeds = null;
+    try { feeds = store && Array.isArray(store.feeds) ? store.feeds : null; } catch (e) { feeds = null; }
+    if (!main || !wrapper || !store || !feeds || !feeds.length || !wrapper.querySelector('.feeds-container')) {
+      deactivateSearchCustom();
+      return;
+    }
+    var keyword = '';
+    try { keyword = (store.searchContext && store.searchContext.keyword) || store.searchValue || ''; } catch (e1) {}
+    if (!keyword) keyword = getSearchKeywordFromUrl();
+    var type = 'all';
+    try { type = String(store.currentSearchType || 'all'); } catch (e2) {}
+    var sort = '';
+    var noteType = '';
+    try {
+      sort = String((store.searchContext && store.searchContext.sort) || '');
+      noteType = String((store.searchContext && store.searchContext.noteType != null) ? store.searchContext.noteType : '');
+    } catch (e3) {}
+    var key = String(keyword) + '\u0001' + type + '\u0001' + sort + '\u0001' + noteType;
+    var firstId = entryDocId(feeds[0] || {});
+    if (!firstId) { deactivateSearchCustom(); return; }
+
+    var list = document.getElementById(SEARCH_LIST_ID);
+    if (!list) {
+      list = document.createElement('div');
+      list.id = SEARCH_LIST_ID;
+      list.className = 'xhs-stealth-search-list';
+    }
+    if (list.parentNode !== main) {
+      main.insertBefore(list, wrapper.nextSibling);
+    }
+    var keyChanged = !!state.searchKey && state.searchKey !== key;
+    var needRebuild = state.searchKey !== key || !list.children.length || !state.searchFirstId || state.searchFirstId !== firstId || state.searchSeen.size > feeds.length;
+    if (needRebuild) {
+      state.searchEpoch += 1;
+      state.searchKey = key;
+      state.searchFirstId = firstId;
+      state.searchSeen = new Set();
+      while (list.firstChild) list.removeChild(list.firstChild);
+      if (keyChanged) {
+        try { wrapper.scrollTop = 0; } catch (e4) {}
+      }
+    }
+    var epoch = state.searchEpoch;
+    var added = 0;
+    for (var i = 0; i < feeds.length; i++) {
+      if (epoch !== state.searchEpoch) break;
+      var entry = feeds[i];
+      if (!entry) continue;
+      var id = entryDocId(entry);
+      if (!id || state.searchSeen.has(id)) continue;
+      var row = buildDocRow(entry, i);
+      if (!row) continue;
+      list.appendChild(row);
+      state.searchSeen.add(id);
+      added += 1;
+    }
+    if (list.children.length) {
+      page.classList.add('xhs-stealth-search-custom');
+      state.searchActive = true;
+    } else {
+      deactivateSearchCustom();
+    }
+    return added;
+  }
+
+  function loadMoreSearchFeeds() {
+    if (!state.enabled || !state.searchActive || state.searchLoading) return Promise.resolve({ ok: false, reason: 'busy' });
+    var now = Date.now();
+    if (state.searchLastLoadAt && now - state.searchLastLoadAt < 500) return Promise.resolve({ ok: false, reason: 'cooldown' });
+    var store = getSearchStore();
+    if (!store || typeof store.loadMore !== 'function') return Promise.resolve({ ok: false, reason: 'no-store' });
+    try {
+      if (store.state === 'loading' || store.state === 'pending' || store.isFetching === true || store.isLoading === true) {
+        return Promise.resolve({ ok: false, reason: 'native-loading' });
+      }
+    } catch (e0) {}
+    state.searchLoading = true;
+    state.searchLastLoadAt = now;
+    var ret;
+    try {
+      ret = store.loadMore();
+    } catch (e) {
+      state.searchLoading = false;
+      return Promise.resolve({ ok: false, reason: 'error' });
+    }
+    return Promise.resolve(ret)
+      .catch(function (e) { return { __error: e }; })
+      .then(function () { return nextPaint(); })
+      .then(function () {
+        syncSearchFeedState();
+        // 原生分页请求可能晚于 nextPaint 返回，补一次延迟同步
+        window.setTimeout(function () {
+          if (state.enabled && state.searchActive) {
+            try { syncSearchFeedState(); } catch (e2) { logErr(e2); }
+          }
+        }, 700);
+        var total = document.querySelectorAll('#' + SEARCH_LIST_ID + ' > .xhs-stealth-doc-row').length;
+        return { ok: true, total: total };
+      })
+      .then(function (res) {
+        state.searchLoading = false;
+        return res;
+      }, function () {
+        state.searchLoading = false;
+        return { ok: false, total: 0 };
+      });
+  }
+
   function loadMoreFeeds() {
     if (!state.enabled) return Promise.resolve({ ok: false, reason: 'disabled' });
     if (state.homeLoading) return Promise.resolve({ ok: false, reason: 'busy' });
@@ -4587,6 +4934,7 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
     state.homeLoading = true;
     state.homeError = '';
     var epoch = state.homeEpoch;
+    var beforeCount = getDocCount();
     ensureHomeBar();
     return Promise.resolve()
       .then(function () {
@@ -4614,14 +4962,11 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
         if (!state.enabled || epoch !== state.homeEpoch) {
           return { ok: false, reason: 'reset', total: getDocCount() };
         }
-        var feeds = [];
-        try { feeds = Array.isArray(store.feeds) ? store.feeds : []; } catch (e) {}
-        var added = renderNewFeeds(feeds, epoch);
-        // 如果 fetchFeeds 直接返回数组而 store.feeds 为空，则从返回值渲染
-        if (!added && pack && Array.isArray(pack.ret) && pack.ret.length) {
-          added = renderNewFeeds(pack.ret, epoch);
-        }
-        return { ok: added > 0 || !state.homeError, added: added, total: getDocCount(), error: state.homeError || '' };
+        // store.feeds 已被 fetchFeeds 更新，交给 syncHomeFeedState 按顺序补齐静态列表
+        syncHomeFeedState();
+        var total = getDocCount();
+        var added = Math.max(0, total - beforeCount);
+        return { ok: added > 0 || !state.homeError, added: added, total: total, error: state.homeError || '' };
       })
       .catch(function (e) {
         state.homeError = String(e && e.message ? e.message : e);
@@ -5176,28 +5521,26 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
     hideBrandNoise();
 
     // 3) 首页文档行与 Pinia 加载状态
-    var nativeItems = document.querySelectorAll('#exploreFeeds > section.note-item');
-    for (var i = 0; i < nativeItems.length; i++) enhanceFeedItem(nativeItems[i]);
+    var homeCustom = document.documentElement.classList.contains('xhs-stealth-home-custom');
+    if (!homeCustom) {
+      var nativeItems = document.querySelectorAll('#exploreFeeds > section.note-item');
+      for (var i = 0; i < nativeItems.length; i++) enhanceFeedItem(nativeItems[i]);
+    }
     syncHomeFeedState();
     ensureHomeBar();
-    // 防止自建容器被 Vue 误删或重复
-    if (document.getElementById(MORE_ID)) {
-      var customRows = document.querySelectorAll('#' + MORE_ID + ' > .xhs-stealth-doc-row');
-      for (var cr = 0; cr < customRows.length; cr++) {
-        var cid = customRows[cr].getAttribute('data-note-id');
-        var nativeSame = cid ? document.querySelector('#exploreFeeds > section.note-item[data-note-id="' + cssEscape(cid) + '"]') : null;
-        if (nativeSame) toggleClass(nativeSame, 'xhs-stealth-dup', true);
-      }
-    }
 
-    // 4) 搜索框 placeholder / 下拉面板
+    // 4) 搜索结果页静态列表
+    syncSearchFeedState();
+    recordSearchFromUrl();
+
+    // 5) 搜索框 placeholder / 下拉面板
     if (state.searchFocused && state.searchBox) {
       if (!state.searchBox.isConnected) { state.searchFocused = false; state.searchBox = null; state.searchInput = null; }
     }
     updateSearchDropdown();
     positionOverlays();
 
-    // 5) 阅读器弹窗与批注
+    // 6) 阅读器弹窗与批注
     var note = getNoteContainer();
     if (note) {
       enhanceReader(note);
@@ -5244,8 +5587,24 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
     }, ms);
   }
 
-  function onMutations() {
+  function onMutations(mutations) {
     if (!state.enabled) return;
+    // 原生虚拟列表被隐藏后仍会随滚动回收/重建节点，这些变更与被隐藏列表无关，不必触发 sweep
+    var homeCustom = document.documentElement.classList.contains('xhs-stealth-home-custom');
+    var searchCustom = !!document.querySelector('.ai-feeds-page.xhs-stealth-search-custom');
+    if (mutations && (homeCustom || searchCustom)) {
+      var relevant = false;
+      for (var i = 0; i < mutations.length; i++) {
+        var target = mutations[i].target;
+        var el = target && target.nodeType === 1 ? target : (target && target.parentElement);
+        if (!el || !el.closest) { relevant = true; break; }
+        if (homeCustom && el.closest('#exploreFeeds')) continue;
+        if (searchCustom && el.closest('.search-layout__main .feeds-wrapper')) continue;
+        relevant = true;
+        break;
+      }
+      if (!relevant) return;
+    }
     if (state.sweeping) { state.dirty = true; return; }
     scheduleSweep(60);
   }
@@ -5367,6 +5726,11 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
       toggleDark();
       return;
     }
+    // 搜索框内直接按 Enter 也记录历史（不拦截原生提交）
+    if ((key === 'Enter' || code === 'Enter' || key === 'NumpadEnter') && !e.isComposing && e.keyCode !== 229 && isSearchInputTarget(e.target)) {
+      var enterQ = (getInputValue(e.target) || '').trim();
+      if (enterQ) rememberSearch(enterQ);
+    }
     if (key === 'Escape' || key === 'Esc' || code === 'Escape') {
       var note = getNoteContainer();
       if (!note) return;
@@ -5425,7 +5789,10 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
     if (clearBtn) {
       e.preventDefault();
       e.stopPropagation();
-      try { window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify([])); } catch (err3) {}
+      try {
+        window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify([]));
+        window.localStorage.setItem(HISTORY_CLEARED_KEY, '1');
+      } catch (err3) {}
       updateHistoryPanel(true);
       if (state.searchFocused) showHistoryPanel();
       return;
@@ -5557,6 +5924,29 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
         loadMoreFeeds();
       }
     }
+    // 搜索结果页：窄屏（带 AI 面板）内部滚动容器是 .search-layout-wrapper；宽屏可能改为页面 window 滚动
+    if (isSearchPage() && state.searchActive) {
+      var sw = (t && t.nodeType === 1 && t.classList && t.classList.contains('search-layout-wrapper')) ? t : null;
+      var searchWindowScroll = !sw && (!t || t === document || t === document.documentElement || t === window);
+      if (sw || searchWindowScroll) {
+        if (!state.searchSyncRaf) {
+          state.searchSyncRaf = window.requestAnimationFrame(function () {
+            state.searchSyncRaf = 0;
+            try { syncSearchFeedState(); } catch (errSearch) { logErr(errSearch); }
+          });
+        }
+        var searchNearBottom = false;
+        if (sw) {
+          searchNearBottom = (sw.scrollTop + sw.clientHeight) >= (sw.scrollHeight - 420);
+        } else {
+          var sdoc = document.documentElement;
+          searchNearBottom = (window.innerHeight + window.scrollY) >= (sdoc.scrollHeight - 420);
+        }
+        if (searchNearBottom && !state.searchLoading) {
+          loadMoreSearchFeeds();
+        }
+      }
+    }
   }
 
   function bindGlobalOnce() {
@@ -5610,10 +6000,10 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
     state.enabled = false;
     if (state.sweepTimer) { clearTimeout(state.sweepTimer); state.sweepTimer = null; }
     var root = document.documentElement;
-    if (root) root.classList.remove('xhs-stealth-dark');
+    if (root) root.classList.remove('xhs-stealth-dark', 'xhs-stealth-home-custom');
 
     // 移除自建 DOM
-    var ids = [STYLE_ID, FAVICON_ID, BRAND_ID, MORE_ID, BAR_ID, HISTORY_PANEL_ID, DARK_BTN_ID];
+    var ids = [STYLE_ID, FAVICON_ID, BRAND_ID, MORE_ID, SEARCH_LIST_ID, BAR_ID, HISTORY_PANEL_ID, DARK_BTN_ID];
     for (var i = 0; i < ids.length; i++) {
       var el = document.getElementById(ids[i]);
       if (el && el.parentNode) el.parentNode.removeChild(el);
@@ -5665,6 +6055,12 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
     state.darkIconState = null;
     state.searchFocused = false;
     state.homeLoading = false;
+    state.homeCustomActive = false;
+    state.searchActive = false;
+    state.searchSeen = new Set();
+    state.searchKey = '';
+    state.searchFirstId = '';
+    state.searchLoading = false;
   }
 
   function enableDisguise() {
@@ -5725,6 +6121,7 @@ html.xhs-stealth-dark #noteContainer .comment-item .xhs-stealth-del-comment:hove
     toggleMedia: function () { return toggleMedia(true); },
     setMedia: function (collapsed) { return setMediaCollapsed(!!collapsed, { manual: true, resetScroll: true }); },
     loadMore: loadMoreFeeds,
+    loadMoreSearch: loadMoreSearchFeeds,
     getFeedStore: getFeedStore,
     sweep: function () { scheduleSweep(0); },
     _state: state
